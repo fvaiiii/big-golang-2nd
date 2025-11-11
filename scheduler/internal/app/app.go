@@ -3,53 +3,61 @@ package app
 import (
 	"context"
 	"fmt"
-	"log"
 	"net/http"
 	"scheduler/scheduler/config"
+	"scheduler/scheduler/internal/adapter/publisher"
 	"scheduler/scheduler/internal/adapter/repo/postgres"
+	"scheduler/scheduler/internal/adapter/subscriber"
 	"scheduler/scheduler/internal/cases"
+	"scheduler/scheduler/internal/input/http/gen"
 	"scheduler/scheduler/internal/input/http/handler"
-	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"go.uber.org/zap"
 )
 
 func Start(cfg config.Config) error {
 	// TODO: Create jobs repo
-	db, err := connectDB(cfg.DB)
+	pgPool, err := postgres.NewPostgresPool(context.Background(), cfg.PG)
 	if err != nil {
-		return fmt.Errorf("failed to connect to database: %w", err)
+		return fmt.Errorf("new postgres pool: %w", err)
 	}
-	defer db.Close()
 
-	jobsRepo := postgres.NewJobsRepo(db) // TODO: pg config
+	jobsRepo := postgres.NewJobsRepo(pgPool)
 
-	schedulerCase := cases.NewSchedulerCase(jobsRepo)
-
-	httpHandler := handler.NewServer(schedulerCase)
-
-	log.Printf("Starting HTTP server on :%s", cfg.HTTP.Port)
-	return http.ListenAndServe(":"+cfg.HTTP.Port, httpHandler)
-}
-
-func connectDB(cfg config.DBConfig) (*pgxpool.Pool, error) {
-	connString := fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		cfg.User, cfg.Password, cfg.Host, cfg.Port, cfg.DBName, cfg.SSLMode,
-	)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	db, err := pgxpool.New(ctx, connString)
+	log, err := zap.NewProduction()
 	if err != nil {
-		return nil, fmt.Errorf("unable to create connection pool: %w", err)
+		return fmt.Errorf("new zap logger: %w", err)
 	}
 
-	if err := db.Ping(ctx); err != nil {
-		return nil, fmt.Errorf("unable to ping database: %w", err)
+	pub, err := publisher.NewNATSJobPublisher(context.Background(), log, cfg.NATSURL)
+	if err != nil {
+		log.Warn("Failed to create NATS publisher, continuing without publisher", zap.Error(err))
 	}
 
-	log.Println("Successfully connected to PostgreSQL")
-	return db, nil
+	scheduler := cases.NewSchedulerCase(jobsRepo, pub, cfg.SchedulerInterval, log)
+	srv := handler.NewServer(scheduler)
+
+	ctx := context.Background()
+	go func() {
+		if err := scheduler.Start(ctx); err != nil {
+			log.Error("Scheduler tick loop failed ", zap.Error(err))
+		}
+	}()
+
+	completionSub, err := subscriber.NewNATSCompletionSubscriber(ctx, log, cfg.NATSURL)
+	if err != nil {
+		log.Warn("Failed to create NATS completion subscriber, continuing without subscriber", zap.Error(err))
+	} else {
+		if err := completionSub.Subscribe(ctx, func(ctx context.Context, completion subscriber.JobCompletion) error {
+			return scheduler.HandleJobCompletion(ctx, completion.JobID, completion.Status, completion.FinishedAt)
+		}); err != nil {
+			log.Warn("Failed to subscribe to completion messages", zap.Error(err))
+		}
+	}
+
+	h := gen.NewStrictHandler(srv, nil)
+	r := gen.HandlerWithOptions(h, gen.ChiServerOptions{})
+
+	return http.ListenAndServe(cfg.HTTPPort, r)
+
 }

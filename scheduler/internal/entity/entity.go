@@ -1,6 +1,17 @@
 package entity
 
-import "scheduler/scheduler/internal/input/http/gen"
+import (
+	"context"
+	"time"
+)
+
+type JobKind uint8
+
+const (
+	JobUndefined = iota
+	JobKindInterval
+	JobKindOnce
+)
 
 type JobStatus string
 
@@ -12,20 +23,17 @@ const (
 )
 
 type Job struct {
-	ID             string                 `json:"id"`
-	Once           *string                `json:"once,omitempty"`
-	Interval       *string                `json:"interval,omitempty"`
-	Status         JobStatus              `json:"status"`
-	CreatedAt      int64                  `json:"createdAt"`
-	LastFinishedAt int64                  `json:"lastFinishedAt"`
-	Payload        map[string]interface{} `json:"payLoad"`
+	ID             string         `json:"id"`
+	Kind           JobKind        `json:"kind,omitempty"`
+	Interval       *time.Duration `json:"interval,omitempty"`
+	Once           *int64         `json:"once,omitempty"`
+	Status         JobStatus      `json:"status"`
+	LastFinishedAt int64          `json:"lastFinishedAt"`
+	Payload        any            `json:"payLoad"`
 }
 
-type Execution struct {
-	ID         *string     `json:"id,omitempty"`
-	JobID      *string     `json:"jobId,omitempty"`
-	WorkerID   *string     `json:"workerId,omitempty"`
-	Status     *gen.Status `json:"status,omitempty"`
-	StartedAt  *int64      `json:"startedAt,omitempty"`
-	FinishedAt *int64      `json:"finishedAt,omitempty"`
+type RunningJob struct {
+	*Job
+
+	Cancel context.CancelFunc
 }
