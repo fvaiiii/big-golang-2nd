@@ -7,8 +7,13 @@ import (
 
 func main() {
 	// TODO: config
-
-	if err := app.Start(config.Config{}); err != nil {
+	cfg, err := config.LoadConfig()
+	if err != nil {
 		panic(err)
 	}
+
+	if err := app.Start(cfg); err != nil {
+		panic(err)
+	}
+
 }

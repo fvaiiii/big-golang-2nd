@@ -2,27 +2,272 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"scheduler/scheduler/internal/entity"
 	"scheduler/scheduler/internal/port/repo"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var _ repo.Jobs = (*JobsRepo)(nil)
+var (
+	query string
+)
 
 type JobsRepo struct {
-	_ pgxpool.Pool
+	db *pgxpool.Pool
 }
 
-func NewJobsRepo( /*config*/ ) *JobsRepo {
-	return &JobsRepo{}
+func NewJobsRepo(db *pgxpool.Pool) *JobsRepo {
+	return &JobsRepo{
+		db: db,
+	}
 }
 
-func (r *JobsRepo) Create(ctx context.Context, job *repo.JobDTO) error {
-	panic("not implemented")
+func (r *JobsRepo) Create(ctx context.Context, job *entity.Job) error {
+	payloadJson, err := json.Marshal(job.Payload)
+	if err != nil {
+		return err
+	}
+	var intervalSeconds *int64
+	if job.Interval != nil {
+		seconds := int64(job.Interval.Seconds())
+		intervalSeconds = &seconds
+	}
+
+	query = `
+		INSERT INTO jobs (id, kind, status, interval_seconds, once_timestamp, last_finished_at, payload)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO NOTHING
+	`
+	_, err = r.db.Exec(ctx, query,
+		job.ID,
+		job.Kind,
+		job.Status,
+		sql.NullInt64{
+			Int64: func() int64 {
+				if intervalSeconds != nil {
+					return *intervalSeconds
+				}
+				return 0
+			}(),
+			Valid: intervalSeconds != nil,
+		},
+		sql.NullInt64{
+			Int64: func() int64 {
+				if job.Once != nil {
+					return *job.Once
+				}
+				return 0
+			}(),
+			Valid: job.Once != nil,
+		},
+		job.LastFinishedAt,
+		payloadJson,
+	)
+	return err
+}
+
+func (r *JobsRepo) Read(ctx context.Context, jobID string) (*entity.Job, error) {
+	var (
+		id              string
+		kind            int
+		intervalSeconds sql.NullInt64
+		onceTimestamp   sql.NullInt64
+		status          string
+		lastFinishedAt  int64
+		payloadJson     []byte
+	)
+
+	query = `
+		SELECT id, kind, status, interval_seconds, once_timestamp, last_finished_at, payload
+		FROM jobs
+		WHERE id = $1
+	`
+
+	err := r.db.QueryRow(ctx, query, jobID).Scan(
+		&id,
+		&kind,
+		&intervalSeconds,
+		&onceTimestamp,
+		&status,
+		&lastFinishedAt,
+		&payloadJson,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, repo.ErrJobNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query row: %w", err)
+	}
+
+	var payload any
+	if len(payloadJson) > 0 {
+		if err := json.Unmarshal(payloadJson, payload); err != nil {
+			return nil, fmt.Errorf("unmarshal payload: %w", err)
+		}
+	}
+
+	var interval *time.Duration
+	if intervalSeconds.Valid {
+		dur := time.Duration(entity.JobKindInterval) * time.Second
+		interval = &dur
+	}
+
+	var once *int64
+	if onceTimestamp.Valid {
+		once = &onceTimestamp.Int64
+	}
+
+	return &entity.Job{
+		ID:             id,
+		Kind:           entity.JobKind(kind),
+		Interval:       interval,
+		Once:           once,
+		Status:         entity.JobStatus(status),
+		LastFinishedAt: lastFinishedAt,
+		Payload:        payload,
+	}, nil
+}
+
+func (r *JobsRepo) Upsert(ctx context.Context, jobs []*entity.Job) error {
+
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	query = `
+		INSERT INTO jobs (id, kind, status, interval_seconds, once_timestamp, last_finished_at, payload)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO UPDATE SET
+			status = EXCLUDED.status,
+			interval_seconds = EXCLUDED.interval_seconds
+			last_finished_at = EXCLUDED.last_finished_at
+	`
+
+	for _, job := range jobs {
+		payloadJson, err := json.Marshal(job.Payload)
+		if err != nil {
+			return err
+		}
+
+		var intervalSeconds *int64
+		if job.Interval != nil {
+			seconds := int64(job.Interval.Seconds())
+			intervalSeconds = &seconds
+		}
+
+		_, err = r.db.Exec(ctx, query,
+			job.ID,
+			int(job.Kind),
+			string(job.Status),
+			intervalSeconds,
+			job.Once,
+			job.LastFinishedAt,
+			payloadJson,
+		)
+
+		if err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
-func (r *JobsRepo) Read(ctx context.Context, jobID string) (*repo.JobDTO, error) {
-	panic("not implemented")
-	return nil, nil
+func (r *JobsRepo) List(ctx context.Context) ([]*entity.Job, error) {
+	query = `
+		SELECT id, kind, status, interval_seconds, once_timestamp, last_finished_at, payload FROM jobs
+		ORDER BY id
+	`
+
+	rows, err := r.db.Query(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []*entity.Job
+	for rows.Next() {
+		var (
+			id              string
+			kind            int
+			status          string
+			intervalSeconds sql.NullInt64
+			onceTimestamp   sql.NullInt64
+			lastFinishedAt  int64
+			payloadJson     []byte
+		)
+
+		if err := rows.Scan(
+			&id,
+			&kind,
+			&status,
+			&intervalSeconds,
+			&onceTimestamp,
+			&lastFinishedAt,
+			&payloadJson,
+		); err != nil {
+			return nil, err
+		}
+
+		var payload any
+		if len(payloadJson) > 0 {
+			if err := json.Unmarshal(payloadJson, payload); err != nil {
+				return nil, fmt.Errorf("unmarhal payload: %w", err)
+			}
+		}
+
+		var interval *time.Duration
+		if intervalSeconds.Valid {
+			dur := time.Duration(intervalSeconds.Int64) * time.Second
+			interval = &dur
+		}
+
+		var once *int64
+		if onceTimestamp.Valid {
+			once = &onceTimestamp.Int64
+		}
+
+		jobs = append(jobs, &entity.Job{
+			ID:             id,
+			Kind:           entity.JobKind(kind),
+			Status:         entity.JobStatus(status),
+			Interval:       interval,
+			Once:           once,
+			LastFinishedAt: lastFinishedAt,
+			Payload:        payload,
+		})
+
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows errod: %w", err)
+	}
+
+	if len(jobs) == 0 {
+		return nil, repo.ErrJobNotFound
+	}
+
+	return jobs, nil
+}
+
+func (r *JobsRepo) Delete(ctx context.Context, jobID string) error {
+	query = `DELETE FROM jobs WHERE id = $1`
+
+	j, err := r.db.Exec(ctx, query, jobID)
+	if err != nil {
+		return fmt.Errorf("failed to delete job: %w", err)
+	}
+
+	if j.RowsAffected() == 0 {
+		return repo.ErrJobNotFound
+	}
+
+	return nil
 }
